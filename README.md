@@ -134,6 +134,8 @@ Queries log entries from Google Cloud Logging. This is the main workhorse tool.
 | `limit` | no | Max entries to return (default: 100, max: 1000) |
 | `order_by` | no | `timestamp asc` or `timestamp desc` (default: `timestamp desc`) |
 
+The response reports `pages` (result pages fetched, up to 20 or a 45-second budget) and `incomplete`. When `incomplete` is `true` the search stopped before covering the whole time range, so a zero or low count is not proof that no entries exist.
+
 **Examples:**
 
 ```

@@ -125,7 +125,7 @@ impl GcloudLogsMcp {
 
     #[tool(
         name = "query_logs",
-        description = "Query log entries from Google Cloud Logging. Supports Cloud Logging filter syntax, resource type filtering, severity filtering, and flexible time ranges."
+        description = "Query log entries from Google Cloud Logging. Supports Cloud Logging filter syntax, resource type filtering, severity filtering, and flexible time ranges. Follows result pages up to `limit`; `incomplete: true` means the search stopped early and the absence of entries is not conclusive."
     )]
     async fn query_logs(
         &self,
@@ -154,14 +154,28 @@ impl GcloudLogsMcp {
                 rmcp::ErrorData::internal_error(e, None)
             })?;
 
+        let message = if result.incomplete {
+            format!(
+                "Search stopped after {} pages before covering the whole time range: {} entries found, more may exist. A low or zero count here is not proof there are none; narrow time_range or filter and retry.",
+                result.pages, result.count
+            )
+        } else {
+            format!(
+                "Query returned {} log entries in {}ms",
+                result.count, result.elapsed_ms
+            )
+        };
+
         Ok(serde_json::json!({
             "success": true,
             "project": p.project,
             "entries": result.entries,
             "count": result.count,
             "has_more": result.next_page_token.is_some(),
+            "pages": result.pages,
+            "incomplete": result.incomplete,
             "executionTime": format!("{}ms", result.elapsed_ms),
-            "message": format!("Query returned {} log entries in {}ms", result.count, result.elapsed_ms)
+            "message": message
         })
         .to_string())
     }
@@ -411,7 +425,7 @@ mod tests {
     },
     {
       "name": "query_logs",
-      "description": "Query log entries from Google Cloud Logging. Supports Cloud Logging filter syntax, resource type filtering, severity filtering, and flexible time ranges.",
+      "description": "Query log entries from Google Cloud Logging. Supports Cloud Logging filter syntax, resource type filtering, severity filtering, and flexible time ranges. Follows result pages up to `limit`; `incomplete: true` means the search stopped early and the absence of entries is not conclusive.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {

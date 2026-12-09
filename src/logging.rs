@@ -6,6 +6,8 @@ use serde::Deserialize;
 use crate::auth::AuthManager;
 
 const LOGGING_API_BASE: &str = "https://logging.googleapis.com/v2";
+const MAX_PAGES: u32 = 20;
+const QUERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
 
 pub struct LoggingClient {
     http: reqwest::Client,
@@ -25,7 +27,16 @@ pub struct QueryResult {
     pub entries: Vec<serde_json::Value>,
     pub count: usize,
     pub next_page_token: Option<String>,
+    pub pages: u32,
+    /// True when a page token remains but fewer than `limit` entries were collected (page cap or time budget hit).
+    pub incomplete: bool,
     pub elapsed_ms: u128,
+}
+
+struct Collected {
+    entries: Vec<serde_json::Value>,
+    next_page_token: Option<String>,
+    pages: u32,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +55,47 @@ struct ListLogsResponse {
     log_names: Vec<String>,
     #[serde(default)]
     next_page_token: Option<String>,
+}
+
+/// fetch(page_token, page_size) returns one page. Loops while a non-empty token remains,
+/// entries < limit, pages < max_pages and start.elapsed() < budget.
+async fn collect_pages<F, Fut>(
+    limit: usize,
+    max_pages: u32,
+    budget: std::time::Duration,
+    mut fetch: F,
+) -> Result<Collected, String>
+where
+    F: FnMut(Option<String>, u32) -> Fut,
+    Fut: std::future::Future<Output = Result<ListEntriesResponse, String>>,
+{
+    let start = Instant::now();
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    let mut page_token: Option<String> = None;
+    let mut pages: u32 = 0;
+
+    loop {
+        let page_size = u32::try_from(limit.saturating_sub(entries.len())).unwrap_or(u32::MAX);
+        let response = fetch(page_token.take(), page_size).await?;
+        pages += 1;
+        entries.extend(response.entries);
+        page_token = response.next_page_token.filter(|t| !t.is_empty());
+
+        if page_token.is_none()
+            || entries.len() >= limit
+            || pages >= max_pages
+            || start.elapsed() >= budget
+        {
+            break;
+        }
+    }
+
+    entries.truncate(limit);
+    Ok(Collected {
+        entries,
+        next_page_token: page_token,
+        pages,
+    })
 }
 
 impl LoggingClient {
@@ -83,41 +135,56 @@ impl LoggingClient {
         }
 
         let start = Instant::now();
+        let limit = params.limit as usize;
+        let http = self.http.clone();
+        let url = format!("{}/entries:list", LOGGING_API_BASE);
 
-        let resp = self
-            .http
-            .post(format!("{}/entries:list", LOGGING_API_BASE))
-            .bearer_auth(&token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("HTTP request failed: {}", e))?;
+        let collected = collect_pages(
+            limit,
+            MAX_PAGES,
+            QUERY_BUDGET,
+            move |page_token, page_size| {
+                let mut page_body = body.clone();
+                page_body["pageSize"] = serde_json::json!(page_size);
+                if let Some(page_token) = page_token {
+                    page_body["pageToken"] = serde_json::Value::String(page_token);
+                }
+                let request = http.post(url.as_str()).bearer_auth(&token).json(&page_body);
+
+                async move {
+                    let resp = request
+                        .send()
+                        .await
+                        .map_err(|e| format!("HTTP request failed: {}", e))?;
+
+                    if !resp.status().is_success() {
+                        let status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        return Err(map_api_error(status.as_u16(), &body, project_name));
+                    }
+
+                    resp.json::<ListEntriesResponse>()
+                        .await
+                        .map_err(|e| format!("Failed to parse response: {}", e))
+                }
+            },
+        )
+        .await?;
 
         let elapsed_ms = start.elapsed().as_millis();
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(map_api_error(status.as_u16(), &body, project_name));
-        }
-
-        let response: ListEntriesResponse = resp
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse response: {}", e))?;
-
-        let entries: Vec<serde_json::Value> = response
-            .entries
-            .into_iter()
-            .map(format_entry)
-            .collect();
+        let entries: Vec<serde_json::Value> =
+            collected.entries.into_iter().map(format_entry).collect();
 
         let count = entries.len();
+        let incomplete = collected.next_page_token.is_some() && count < limit;
 
         Ok(QueryResult {
             entries,
             count,
-            next_page_token: response.next_page_token,
+            next_page_token: collected.next_page_token,
+            pages: collected.pages,
+            incomplete,
             elapsed_ms,
         })
     }
@@ -424,6 +491,18 @@ fn map_api_error(status: u16, body: &str, project_name: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// A canned page with `n` entries (`{"n": 0}`, `{"n": 1}`, ...) and an optional token.
+    fn page(n: usize, token: Option<&str>) -> ListEntriesResponse {
+        ListEntriesResponse {
+            entries: (0..n).map(|i| json!({"n": i})).collect(),
+            next_page_token: token.map(str::to_string),
+        }
+    }
 
     #[test]
     fn truncates_multibyte_payload_without_panicking() {
@@ -554,5 +633,140 @@ mod tests {
             build_filter(&params).unwrap(),
             "resource.type=\"gce_instance\""
         );
+    }
+
+    #[tokio::test]
+    async fn collect_pages_follows_empty_first_page() {
+        let responses = RefCell::new(VecDeque::from(vec![page(0, Some("t1")), page(2, None)]));
+        let calls = RefCell::new(Vec::new());
+        let collected = collect_pages(100, MAX_PAGES, BUDGET, |token, size| {
+            calls.borrow_mut().push((token, size));
+            let next = responses
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected page request");
+            std::future::ready(Ok(next))
+        })
+        .await
+        .expect("collect succeeds");
+
+        assert_eq!(collected.entries, vec![json!({"n": 0}), json!({"n": 1})]);
+        assert_eq!(collected.pages, 2);
+        assert_eq!(collected.next_page_token, None);
+        assert_eq!(
+            *calls.borrow(),
+            vec![(None, 100), (Some("t1".to_string()), 100)]
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_pages_stops_at_limit() {
+        let responses = RefCell::new(VecDeque::from(vec![
+            page(3, Some("t1")),
+            page(3, Some("t2")),
+            page(3, Some("t3")),
+        ]));
+        let calls = RefCell::new(Vec::new());
+        let collected = collect_pages(5, MAX_PAGES, BUDGET, |token, size| {
+            calls.borrow_mut().push((token, size));
+            let next = responses
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected page request");
+            std::future::ready(Ok(next))
+        })
+        .await
+        .expect("collect succeeds");
+
+        let sizes: Vec<u32> = calls.borrow().iter().map(|(_, size)| *size).collect();
+        assert_eq!(sizes, vec![5, 2]);
+        assert_eq!(
+            collected.entries,
+            vec![
+                json!({"n": 0}),
+                json!({"n": 1}),
+                json!({"n": 2}),
+                json!({"n": 0}),
+                json!({"n": 1}),
+            ]
+        );
+        assert_eq!(collected.pages, 2);
+        assert_eq!(collected.next_page_token, Some("t2".to_string()));
+    }
+
+    #[tokio::test]
+    async fn collect_pages_flags_incomplete_at_page_cap() {
+        let responses = RefCell::new(VecDeque::from(vec![
+            page(0, Some("t1")),
+            page(0, Some("t2")),
+            page(0, Some("t3")),
+            page(0, Some("t4")),
+        ]));
+        let calls = RefCell::new(0u32);
+        let collected = collect_pages(5, 3, BUDGET, |_, _| {
+            *calls.borrow_mut() += 1;
+            let next = responses
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected page request");
+            std::future::ready(Ok(next))
+        })
+        .await
+        .expect("collect succeeds");
+
+        assert_eq!(*calls.borrow(), 3);
+        assert_eq!(collected.pages, 3);
+        assert!(collected.entries.is_empty());
+        assert_eq!(collected.next_page_token, Some("t3".to_string()));
+    }
+
+    #[tokio::test]
+    async fn collect_pages_stops_at_time_budget() {
+        let calls = RefCell::new(0u32);
+        let collected = collect_pages(5, MAX_PAGES, std::time::Duration::ZERO, |_, _| {
+            *calls.borrow_mut() += 1;
+            std::future::ready(Ok(page(0, Some("t1"))))
+        })
+        .await
+        .expect("collect succeeds");
+
+        assert_eq!(*calls.borrow(), 1);
+        assert_eq!(collected.pages, 1);
+        assert_eq!(collected.next_page_token, Some("t1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn collect_pages_stops_without_token() {
+        let calls = RefCell::new(0u32);
+        let collected = collect_pages(100, MAX_PAGES, BUDGET, |_, _| {
+            *calls.borrow_mut() += 1;
+            std::future::ready(Ok(page(1, Some(""))))
+        })
+        .await
+        .expect("collect succeeds");
+
+        assert_eq!(*calls.borrow(), 1);
+        assert_eq!(collected.entries, vec![json!({"n": 0})]);
+        assert_eq!(collected.pages, 1);
+        assert_eq!(collected.next_page_token, None);
+    }
+
+    #[tokio::test]
+    async fn collect_pages_propagates_error() {
+        let calls = RefCell::new(0u32);
+        let result = collect_pages(100, MAX_PAGES, BUDGET, |_, _| {
+            let n = *calls.borrow();
+            *calls.borrow_mut() += 1;
+            let response = if n == 0 {
+                Ok(page(1, Some("t1")))
+            } else {
+                Err("boom".to_string())
+            };
+            std::future::ready(response)
+        })
+        .await;
+
+        assert_eq!(result.err(), Some("boom".to_string()));
+        assert_eq!(*calls.borrow(), 2);
     }
 }
